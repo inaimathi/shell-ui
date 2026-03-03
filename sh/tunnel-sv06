@@ -1,0 +1,1 @@
+screen -dmS sv06-tunnel ssh -L 8082:192.168.0.61:80 inaimathi@24.52.241.3

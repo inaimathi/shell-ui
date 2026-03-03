@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 import re
 import os
+import json
 import time
 from optparse import OptionParser
 
@@ -15,6 +16,9 @@ headers = {
     "Accept-Language": "en-US,en;q=0.8",
     "Accept-Charset": "ISO-8859-1,utf-8;q=0.7,*;q=0.3",
 }
+
+META_KEYS = ["prompt", "negativePrompt", "cfgScale", "steps", "sampler", "seed"]
+META_RENAME = {"negativePrompt": "negative_prompt", "cfgScale": "cfg_scale"}
 
 
 def imageStream(username):
@@ -34,38 +38,211 @@ def imageStream(username):
         res = resp.json()
 
 
+def postImageStream(post_id):
+    """Yield all images belonging to a specific post ID."""
+    url = f"https://civitai.com/api/v1/images?postId={post_id}&nsfw=X"
+    resp = requests.get(url, headers=headers)
+    if not resp.status_code == 200:
+        print(f"   !! Failed to fetch post {post_id}: HTTP {resp.status_code}")
+        return
+    res = resp.json()
+    for image in res.get("items", []):
+        yield image
+    while "nextPage" in res.get("metadata", {}):
+        resp = requests.get(res["metadata"]["nextPage"], headers=headers)
+        if not resp.status_code == 200:
+            return
+        res = resp.json()
+        for image in res.get("items", []):
+            yield image
+
+
+def extract_meta(image):
+    """Pull generation metadata out of an image record, normalising key names."""
+    raw = image.get("meta") or {}
+    record = {}
+    for key in META_KEYS:
+        out_key = META_RENAME.get(key, key)
+        record[out_key] = raw.get(key)
+    return record
+
+
+def resolve_meta_path(meta_opt):
+    """
+    Turn the --meta argument into a concrete .jsonl filepath.
+    - If it already ends in .jsonl, use it as-is.
+    - If it's an existing directory (or looks like one), create civit_meta.jsonl inside it.
+    """
+    if meta_opt.endswith(".jsonl"):
+        return meta_opt
+    # Treat as a directory
+    os.makedirs(meta_opt, exist_ok=True)
+    return os.path.join(meta_opt, "civit_meta.jsonl")
+
+
+def load_seen_urls(meta_path):
+    """Return a set of URLs already recorded in the jsonl file."""
+    seen = set()
+    if not os.path.exists(meta_path):
+        return seen
+    with open(meta_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+                if record.get("url"):
+                    seen.add(record["url"])
+            except json.JSONDecodeError:
+                pass
+    return seen
+
+
+def write_meta(meta_path, image, fname, seen_urls=None):
+    """Append one JSON line with metadata + url + filename for an image.
+    Returns False (and writes nothing) if:
+      - both prompt and negative_prompt are null, or
+      - the URL is already present in seen_urls (deduplication).
+    Updates seen_urls in-place when a record is written."""
+    record = extract_meta(image)
+    if record.get("prompt") is None and record.get("negative_prompt") is None:
+        return False
+    url = image.get("url")
+    if seen_urls is not None and url in seen_urls:
+        return False
+    record["url"] = url
+    record["filename"] = fname
+    with open(meta_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    if seen_urls is not None:
+        seen_urls.add(url)
+    return True
+
+
+def parse_target(target):
+    """
+    Return (kind, id_or_name) where kind is 'user' or 'post'.
+    Accepts:
+      - bare username                       → ('user', 'username')
+      - https://civitai.com/user/foo/...    → ('user', 'foo')
+      - https://civitai.com/posts/12345     → ('post', '12345')
+      - bare integer / 'post:12345'         → ('post', '12345')
+    """
+    t = target.strip().strip("/")
+
+    if t.startswith("http"):
+        post_hit = re.search(r"/posts/(\d+)", t)
+        if post_hit:
+            return "post", post_hit.group(1)
+        user_hit = re.search(r"/user/([^/]+)", t)
+        if user_hit:
+            return "user", user_hit.group(1)
+        return None, None
+
+    if t.startswith("post:"):
+        return "post", t[5:]
+
+    if re.fullmatch(r"\d+", t):
+        return "post", t
+
+    return "user", t
+
+
 if __name__ == "__main__":
-    parser = OptionParser()
+    parser = OptionParser(usage="usage: %prog [options] <username|post_url> ...")
     parser.add_option(
         "-d",
         "--delay",
         dest="delay",
         default="1",
-        help="Manually specify the number of seconds to pause before downloading each target.",
+        help="Seconds to pause before each download (default: 1).",
+    )
+    parser.add_option(
+        "--no-dedupe",
+        dest="no_dedupe",
+        action="store_true",
+        default=False,
+        help="Skip deduplication check and always append metadata, even if the URL was already recorded.",
+    )
+    parser.add_option(
+        "--meta-only",
+        dest="meta_only",
+        action="store_true",
+        default=False,
+        help=(
+            "Only collect metadata — do not download images. "
+            "If a file already exists locally it will be referenced in 'filename'; "
+            "otherwise 'filename' will be null."
+        ),
+    )
+    parser.add_option(
+        "-m",
+        "--meta",
+        dest="meta",
+        default=None,
+        help=(
+            "Path to a .jsonl file (or a directory) to append image metadata into. "
+            "Each line will contain prompt, negative_prompt, cfg_scale, steps, "
+            "sampler, seed, url, and filename."
+        ),
     )
 
     (options, args) = parser.parse_args()
 
-    for username in args:
-        name = username.strip().strip("/")
-        if name.startswith("http"):
-            hit = re.search("user/(.*?)/", name)
-            if hit:
-                name = hit.group(1)
-            else:
+    meta_path = resolve_meta_path(options.meta or "./metadata.jsonl")
+    seen_urls = None if options.no_dedupe else load_seen_urls(meta_path)
+    if meta_path:
+        print(f"Metadata will be written to: {meta_path}")
+
+    delay = int(options.delay)
+
+    for target in args:
+        kind, ident = parse_target(target)
+
+        if kind is None:
+            print(f"!! Could not parse target: {target!r} — skipping.")
+            continue
+
+        if kind == "post":
+            out_dir = f"post_{ident}"
+            print(f"Getting post {ident} → {out_dir}/")
+            if not os.path.isdir(out_dir):
+                os.mkdir(out_dir)
+            stream = postImageStream(ident)
+        else:
+            out_dir = ident
+            print(f"Getting user {ident} → {out_dir}/")
+            if not os.path.isdir(out_dir):
+                os.mkdir(out_dir)
+            stream = imageStream(ident)
+
+        for image in stream:
+            fname = f"{out_dir}/{image['id']}.jpeg"
+            already_have = os.path.exists(fname)
+
+            if options.meta_only:
+                if meta_path:
+                    write_meta(
+                        meta_path, image, fname if already_have else None, seen_urls
+                    )
+                if not already_have:
+                    print(f"   -- skipping download (--meta-only): {fname}")
                 continue
 
-        if not os.path.isdir(name):
-            os.mkdir(name)
-
-        print(f"Getting {name}...")
-        for image in imageStream(name):
-            fname = f"{name}/{image['id']}.jpeg"
-            if os.path.exists(fname):
+            if already_have:
                 print(f"   -- already got {fname}...")
+                if meta_path:
+                    write_meta(meta_path, image, fname, seen_urls)
                 continue
-            if options.delay is not None:
-                time.sleep(int(options.delay))
+
+            if delay:
+                time.sleep(delay)
+
             print(f"   {fname}...")
+            img_resp = requests.get(image["url"], headers=headers)
             with open(fname, "wb") as dest:
-                dest.write(requests.get(image["url"], headers=headers).content)
+                dest.write(img_resp.content)
+
+            if meta_path:
+                write_meta(meta_path, image, fname, seen_urls)

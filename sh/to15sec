@@ -1,0 +1,100 @@
+#!/usr/bin/bash
+
+# Check if any arguments were provided
+if [ $# -eq 0 ]; then
+    echo "Usage: $0 <video_file1> [video_file2] ..."
+    echo "Supported formats: .mp4, .mkv"
+    exit 1
+fi
+
+# Function to process a single video file
+process_video() {
+    local input_file="$1"
+
+    # Check if file exists
+    if [ ! -f "$input_file" ]; then
+        echo "Error: File '$input_file' not found"
+        return 1
+    fi
+
+    # Check if file has supported extension
+    if [[ ! "$input_file" =~ \.(mp4|mkv)$ ]]; then
+        echo "Warning: Skipping '$input_file' - not a .mp4 or .mkv file"
+        return 1
+    fi
+
+    # Extract basename and extension
+    local basename=$(basename "$input_file")
+    local filename="${basename%.*}"
+    local extension="${basename##*.}"
+    local output_file="${filename}_15.${extension}"
+
+    echo "Processing: $input_file -> $output_file"
+
+    # Get video duration
+    local duration=$(ffprobe -v quiet -show_entries format=duration -of csv=p=0 "$input_file" 2>/dev/null)
+
+    if [ -z "$duration" ] || [ "$duration" = "N/A" ]; then
+        echo "Error: Could not get duration for '$input_file'"
+        return 1
+    fi
+
+    # Calculate speed multiplier
+    local speed_multiplier=$(echo "scale=6; $duration / 15" | bc -l)
+
+    if [ -z "$speed_multiplier" ]; then
+        echo "Error: Could not calculate speed multiplier for '$input_file'"
+        return 1
+    fi
+
+    echo "Duration: ${duration}s, Speed multiplier: ${speed_multiplier}x"
+
+    # Handle audio tempo (ffmpeg atempo filter has max 2x per filter)
+    local atempo_filters=""
+    local remaining_speed=$speed_multiplier
+
+    while (( $(echo "$remaining_speed > 2" | bc -l) )); do
+        atempo_filters="${atempo_filters}atempo=2,"
+        remaining_speed=$(echo "scale=6; $remaining_speed / 2" | bc -l)
+    done
+
+    if (( $(echo "$remaining_speed > 1" | bc -l) )); then
+        atempo_filters="${atempo_filters}atempo=${remaining_speed}"
+    else
+        atempo_filters="${atempo_filters}atempo=1"
+    fi
+
+    # Remove trailing comma if present
+    atempo_filters=$(echo "$atempo_filters" | sed 's/,$//')
+
+    # Build and execute ffmpeg command
+    ffmpeg -i "$input_file" \
+        -filter_complex "[0:v]setpts=PTS/${speed_multiplier}[v];[0:a]${atempo_filters}[a]" \
+        -map "[v]" -map "[a]" \
+        -map_metadata -1 \
+        -fflags +bitexact \
+        -y "$output_file"
+
+    if [ $? -eq 0 ]; then
+        echo "Successfully created: $output_file"
+    else
+        echo "Error processing: $input_file"
+        return 1
+    fi
+}
+
+# Check if required tools are available
+for tool in ffmpeg ffprobe bc; do
+    if ! command -v "$tool" &> /dev/null; then
+        echo "Error: $tool is not installed or not in PATH"
+        exit 1
+    fi
+done
+
+# Process each input file
+for input_file in "$@"; do
+    process_video "$input_file"
+    echo "---"
+done
+
+echo "Processing complete!"

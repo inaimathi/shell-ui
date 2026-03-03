@@ -1,0 +1,41 @@
+#!/bin/bash
+
+# Script to print PDF files to Zebra GK420d printer
+# Usage: print-label <pdf_file>
+
+# Check if a file argument was provided
+if [ $# -eq 0 ]; then
+    echo "Usage: $0 <pdf_file>"
+    echo "Example: $0 document.pdf"
+    exit 1
+fi
+
+PDF_FILE="$1"
+
+# Check if the file exists
+if [ ! -f "$PDF_FILE" ]; then
+    echo "Error: File '$PDF_FILE' not found."
+    exit 1
+fi
+
+# Check if the file is a PDF (basic check by extension)
+if [[ ! "$PDF_FILE" =~ \.pdf$ ]] && [[ ! "$PDF_FILE" =~ \.PDF$ ]]; then
+    echo "Warning: File doesn't appear to be a PDF (no .pdf extension)"
+    read -p "Continue anyway? (y/n): " -n 1 -r
+    echo
+    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+        exit 1
+    fi
+fi
+
+# Print the PDF to the Zebra printer
+echo "Printing '$PDF_FILE' to Zebra GK420d printer..."
+lp -d Zebra_Technologies_ZTC_GK420d "$PDF_FILE"
+
+# Check if the print command was successful
+if [ $? -eq 0 ]; then
+    echo "Print job submitted successfully."
+else
+    echo "Error: Failed to submit print job."
+    exit 1
+fi

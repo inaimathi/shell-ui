@@ -1,0 +1,1 @@
+screen -dmS webui-tunnel ssh -L 8085:127.0.0.1:7860 inaimathi@24.52.241.3
