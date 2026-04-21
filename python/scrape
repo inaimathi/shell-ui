@@ -143,9 +143,9 @@ def __newFromUri(getter, uri, fname=False):
     if not fname:
         fname = __fnameFromUri(uri)
     if (not FORCE) and os.path.exists(fname):
-        log.warn("Already got: %s", fname)
+        log.warning("Already got: %s", fname)
     elif (not FORCE) and os.path.exists(__fnameFromUri(uri)):
-        log.warn("Already got: %s as %s", fname, __fnameFromUri(uri))
+        log.warning("Already got: %s as %s", fname, __fnameFromUri(uri))
     else:
         log.log(25, "Getting %s ...", fname)
         getter(uri, fname)
