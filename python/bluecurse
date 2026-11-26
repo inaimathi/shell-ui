@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+"""bluecurse - a minimal curses front end for Bluetooth on Linux (BlueZ).
+
+Standard library only. It needs two programs that ship with Ubuntu:
+
+  bluetoothctl  (package: bluez)    does the work: scan, pair, connect, power
+  busctl        (package: systemd)  reads device state as JSON over D-Bus
+                (optional: falls back to bluetoothctl if it fails)
+
+One long-lived `bluetoothctl` runs behind a pty. It owns the scan and acts as
+the pairing agent, so PIN / passkey prompts show up here as dialogs.
+
+Keys:
+  Up/Down, j/k   move
+  Enter, Space   pair (nearby device) or connect/disconnect (paired device)
+  a              toggle autoconnect (BlueZ "trusted")
+  s              start/stop a 30 second scan
+  p              Bluetooth power on/off
+  x              forget (unpair) device
+  u              show/hide nearby devices that have no name
+  q              quit
+"""
+
+import collections
+import curses
+import fcntl
+import json
+import os
+import pty
+import queue
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+
+SCAN_SECONDS = 30
+POLL_SECONDS = 1.0
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Za-z0-9]|[\x01\x02\x07]")
+SHELL_PROMPT_RE = re.compile(r"^(?:\[[^\]]*\][#>]\s*)+")
+MAC_RE = re.compile(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
+
+# Questions the bluetoothctl agent asks (they end without a newline).
+AGENT_PROMPTS = [
+    ("confirm", re.compile(r"Confirm passkey (\d+) \(yes/no\):\s*")),
+    ("accept", re.compile(r"Accept pairing \(yes/no\):\s*")),
+    ("authorize", re.compile(r"Authorize service (\S+) \(yes/no\):\s*")),
+    ("pin", re.compile(r"Enter PIN code:\s*")),
+    ("passkey", re.compile(r"Enter passkey \(number in 0-999999\):\s*")),
+]
+SHOW_CODE_RE = re.compile(r"\[agent\]\s*(PIN code|Passkey):\s*(\S+)")
+
+NOISE_PREFIXES = (
+    "[NEW]", "[CHG]", "[DEL]", "Agent registered", "Agent unregistered",
+    "Request ", "Discovery started", "Discovery stopped",
+    "SetDiscoveryFilter", "[agent]",
+)
+
+KIND = {
+    "audio-headset": "audio", "audio-headphones": "audio", "audio-card": "audio",
+    "input-keyboard": "keyboard", "input-mouse": "mouse",
+    "input-gaming": "gamepad", "input-tablet": "tablet",
+    "phone": "phone", "computer": "computer", "printer": "printer",
+    "camera-photo": "camera", "camera-video": "camera",
+}
+
+
+def unwrap(value):
+    """Strip busctl's {"type": ..., "data": ...} variant wrappers."""
+    if isinstance(value, dict):
+        if set(value) == {"type", "data"}:
+            return unwrap(value["data"])
+        return {k: unwrap(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [unwrap(v) for v in value]
+    return value
+
+
+def run_tool(argv):
+    """Run a helper; return (stdout, None) or (None, short error text)."""
+    try:
+        out = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, errors="replace", timeout=6)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, "%s: %s" % (argv[0], exc)
+    if out.returncode != 0:
+        detail = (out.stderr.strip() or out.stdout.strip() or "no output").splitlines()[-1]
+        return None, "%s exit %d: %s" % (argv[0], out.returncode, detail)
+    return out.stdout, None
+
+
+def parse_fields(text):
+    fields = {}
+    for line in text.splitlines()[1:]:
+        key, sep, val = line.strip().partition(": ")
+        if sep and key not in fields:
+            fields[key] = val.strip()
+    return fields
+
+
+def read_bluez_ctl():
+    """Fallback: read state with one-shot bluetoothctl calls (slower)."""
+    out, err = run_tool(["bluetoothctl", "show"])
+    if err:
+        return None, [], err
+    m = MAC_RE.search(out)
+    if not m:
+        return None, [], "no Bluetooth adapter found"
+    f = parse_fields(out)
+    adapter = {"path": "", "id": "adapter", "address": m.group(0),
+               "alias": f.get("Alias", f.get("Name", "")),
+               "powered": f.get("Powered") == "yes",
+               "discovering": f.get("Discovering") == "yes"}
+    out, err = run_tool(["bluetoothctl", "devices"])
+    if err:
+        return adapter, [], err
+    devices = []
+    for mac in MAC_RE.findall(out):
+        info, err = run_tool(["bluetoothctl", "info", mac])
+        if err:
+            continue
+        f = parse_fields(info)
+        alias = f.get("Alias") or f.get("Name") or ""
+        named = "Name" in f or (bool(alias) and alias.upper() != mac.replace(":", "-").upper())
+        rssi = re.search(r"-?\d+\)?$", f.get("RSSI", ""))
+        devices.append({
+            "mac": mac, "name": alias if named else "(no name) " + mac,
+            "named": named, "paired": f.get("Paired") == "yes",
+            "trusted": f.get("Trusted") == "yes",
+            "connected": f.get("Connected") == "yes",
+            "kind": KIND.get(f.get("Icon", ""), ""),
+            "rssi": int(rssi.group(0).rstrip(")")) if rssi else None,
+        })
+    return adapter, devices, None
+
+
+BUSCTL_ERROR = None   # set once busctl has failed; we then stop using it
+
+
+def read_bluez():
+    """Return (adapter, devices, error). busctl first, bluetoothctl after."""
+    global BUSCTL_ERROR
+    if BUSCTL_ERROR is None:
+        result = read_bluez_busctl()
+        if result[2] is None or result[2] == "no Bluetooth adapter found":
+            return result
+        BUSCTL_ERROR = result[2]
+    return read_bluez_ctl()
+
+
+def read_bluez_busctl():
+    out, err = run_tool(
+        ["busctl", "--system", "--json=short", "call", "org.bluez", "/",
+         "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"])
+    if err:
+        return None, [], err
+    try:
+        objects = unwrap(json.loads(out)["data"][0])
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None, [], "could not parse busctl output"
+
+    adapter = None
+    for path in sorted(objects):
+        props = objects[path].get("org.bluez.Adapter1")
+        if props is not None:
+            adapter = {
+                "path": path,
+                "id": path.rsplit("/", 1)[-1],
+                "address": props.get("Address", ""),
+                "alias": props.get("Alias", ""),
+                "powered": bool(props.get("Powered")),
+                "discovering": bool(props.get("Discovering")),
+            }
+            break
+    if adapter is None:
+        return None, [], "no Bluetooth adapter found"
+
+    devices = []
+    for path, ifaces in objects.items():
+        props = ifaces.get("org.bluez.Device1")
+        if props is None or props.get("Adapter") != adapter["path"]:
+            continue
+        mac = props.get("Address", "")
+        alias = props.get("Alias") or props.get("Name") or ""
+        named = bool(props.get("Name")) or (
+            bool(alias) and alias.upper() != mac.replace(":", "-").upper())
+        icon = props.get("Icon", "")
+        devices.append({
+            "mac": mac,
+            "name": alias if named else "(no name) " + mac,
+            "named": named,
+            "paired": bool(props.get("Paired")),
+            "trusted": bool(props.get("Trusted")),
+            "connected": bool(props.get("Connected")),
+            "kind": KIND.get(icon, ""),
+            "rssi": props.get("RSSI"),
+        })
+    return adapter, devices, None
+
+
+class Ctl:
+    """A long-lived bluetoothctl behind a pty."""
+
+    def __init__(self, on_line, on_prompt):
+        self.on_line = on_line
+        self.on_prompt = on_prompt
+        self.sent = collections.deque(maxlen=20)
+        master, slave = pty.openpty()
+        # Wide terminal so readline never wraps the lines we parse.
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
+        self.proc = subprocess.Popen(
+            ["bluetoothctl"], stdin=slave, stdout=slave, stderr=slave,
+            close_fds=True, start_new_session=True,
+            env=dict(os.environ, TERM="dumb"))
+        os.close(slave)
+        self.fd = master
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def send(self, command):
+        self.sent.append(command)
+        try:
+            os.write(self.fd, (command + "\n").encode())
+        except OSError:
+            pass
+
+    def close(self):
+        self.send("scan off")
+        self.send("quit")
+        try:
+            self.proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+    def _reader(self):
+        buf = ""
+        while True:
+            try:
+                chunk = os.read(self.fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += ANSI_RE.sub("", chunk.decode("utf-8", "replace"))
+            # Agent questions first: they have no trailing newline.
+            while True:
+                best = None
+                for kind, rx in AGENT_PROMPTS:
+                    m = rx.search(buf)
+                    if m and (best is None or m.start() < best[1].start()):
+                        best = (kind, m)
+                if best is None:
+                    break
+                kind, m = best
+                self._lines(buf[:m.start()])
+                buf = buf[m.end():]
+                self.on_prompt(kind, m.group(1) if m.groups() else None)
+            parts = re.split(r"[\r\n]", buf)
+            buf = parts.pop()
+            for part in parts:
+                self._lines(part)
+        self.on_line("bluetoothctl exited")
+
+    def _lines(self, text):
+        for raw in re.split(r"[\r\n]", text):
+            line = SHELL_PROMPT_RE.sub("", raw.strip()).strip()
+            if line and line not in self.sent:
+                self.on_line(line)
+
+
+class App:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.adapter = None
+        self.devices = []
+        self.error = "starting..."
+        self.events = queue.Queue()
+        self.log = collections.deque(maxlen=50)
+        self.selected = None          # MAC of the highlighted device
+        self.show_unnamed = False
+        self.scan_until = None
+        self.pairing = None           # (mac, name) while a pair is in flight
+        self.banner = None            # e.g. "Type on the device: 123456"
+        self.reconnect_at = None
+        self.cancel_dialog = False
+        self.running = True
+        self.poke = threading.Event()
+        self.ctl = Ctl(self.on_line, self.on_prompt)
+        threading.Thread(target=self.poller, daemon=True).start()
+
+    # ---- background threads -------------------------------------------
+
+    def poller(self):
+        selected_adapter = None
+        reported = False
+        while self.running:
+            try:
+                adapter, devices, error = read_bluez()
+            except Exception as exc:  # keep the poller alive, show the cause
+                adapter, devices, error = None, [], "state read failed: %r" % exc
+            if BUSCTL_ERROR and not reported:
+                reported = True
+                self.log.append("busctl unusable, using bluetoothctl instead (%s)" % BUSCTL_ERROR)
+            with self.lock:
+                self.adapter, self.devices, self.error = adapter, devices, error
+            if adapter and adapter["address"] != selected_adapter:
+                selected_adapter = adapter["address"]
+                self.ctl.send("select " + selected_adapter)
+            self.poke.wait(POLL_SECONDS)
+            self.poke.clear()
+
+    def on_line(self, line):
+        m = SHOW_CODE_RE.search(line)
+        if m:
+            self.banner = "Type this on the device, then Enter: " + m.group(2)
+            return
+        if line.startswith(NOISE_PREFIXES):
+            if line.startswith("Request cancel"):
+                self.cancel_dialog = True
+            return
+        if "Pairing successful" in line:
+            self.events.put(("paired", None))
+        elif "Failed to pair" in line:
+            self.events.put(("pairfail", None))
+        if "org.bluez.Error.Blocked" in line or "rfkill" in line.lower():
+            line += "  (try: rfkill unblock bluetooth)"
+        self.log.append(self.with_names(line))
+        self.poke.set()
+
+    def on_prompt(self, kind, arg):
+        self.cancel_dialog = False
+        self.events.put((kind, arg))
+
+    # ---- helpers --------------------------------------------------------
+
+    def with_names(self, line):
+        with self.lock:
+            names = {d["mac"].upper(): d["name"] for d in self.devices if d["named"]}
+        return MAC_RE.sub(lambda m: names.get(m.group(0).upper(), m.group(0)), line)
+
+    def snapshot(self):
+        with self.lock:
+            return self.adapter, list(self.devices), self.error
+
+    def rows(self, devices):
+        """Build display rows: ("head", text) or ("dev", device)."""
+        paired = sorted((d for d in devices if d["paired"]),
+                        key=lambda d: (not d["connected"], d["name"].lower()))
+        nearby = [d for d in devices if not d["paired"]]
+        hidden = 0
+        if not self.show_unnamed:
+            hidden = sum(1 for d in nearby if not d["named"])
+            nearby = [d for d in nearby if d["named"]]
+        nearby.sort(key=lambda d: (d["rssi"] is None, -(d["rssi"] or 0), d["name"].lower()))
+        out = [("head", "Paired devices")]
+        out += [("dev", d) for d in paired] or [("note", "none yet")]
+        head = "Nearby devices"
+        if hidden:
+            head += "  (%d without a name hidden, u to show)" % hidden
+        out.append(("head", head))
+        out += [("dev", d) for d in nearby] or [("note", "none seen - press s to scan")]
+        return out
+
+    def current(self, devices):
+        devs = [r[1] for r in self.rows(devices) if r[0] == "dev"]
+        if not devs:
+            self.selected = None
+            return None, devs
+        for d in devs:
+            if d["mac"] == self.selected:
+                return d, devs
+        self.selected = devs[0]["mac"]
+        return devs[0], devs
+
+    def say(self, text):
+        self.log.append(text)
+
+    # ---- drawing --------------------------------------------------------
+
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and 0 <= x < w - 1:
+            try:
+                self.scr.addstr(y, x, text[:w - 1 - x], attr)
+            except curses.error:
+                pass
+
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        adapter, devices, error = self.snapshot()
+        sel, _ = self.current(devices)
+
+        self.put(0, 1, "bluecurse", curses.A_BOLD)
+        if error:
+            self.put(0, 12, error, self.red)
+        else:
+            x = 12
+            label = "%s (%s)" % (adapter["alias"] or adapter["id"], adapter["id"])
+            self.put(0, x, label)
+            x += len(label) + 3
+            self.put(0, x, "Power: ")
+            self.put(0, x + 7, "ON" if adapter["powered"] else "OFF",
+                     (self.green if adapter["powered"] else self.red) | curses.A_BOLD)
+            x += 13
+            if self.scan_until:
+                left = max(0, int(self.scan_until - time.time()))
+                self.put(0, x, "Scanning %2ds" % left, self.yellow)
+            elif adapter["discovering"]:
+                self.put(0, x, "Scanning", self.yellow)
+
+        rows = self.rows(devices)
+        top, bottom = 2, h - 6           # list area [top, bottom)
+        space = max(1, bottom - top)
+        sel_index = next((i for i, r in enumerate(rows)
+                          if r[0] == "dev" and sel and r[1]["mac"] == sel["mac"]), 0)
+        offset = max(0, min(sel_index - space + 2, len(rows) - space)) if sel_index >= space - 1 else 0
+        name_w = max(16, min(36, w - 40))
+        for i, row in enumerate(rows[offset:offset + space]):
+            y = top + i
+            if row[0] == "head":
+                self.put(y, 1, row[1], curses.A_BOLD | curses.A_UNDERLINE)
+            elif row[0] == "note":
+                self.put(y, 3, row[1], curses.A_DIM)
+            else:
+                d = row[1]
+                name = d["name"]
+                if len(name) > name_w:
+                    name = name[:name_w - 1] + "~"
+                if d["paired"]:
+                    tail = "%-10s %s" % ("connected" if d["connected"] else "-",
+                                         "autoconnect" if d["trusted"] else "manual")
+                else:
+                    tail = "%s dBm" % d["rssi"] if d["rssi"] is not None else ""
+                line = " %-*s  %-9s %s " % (name_w, name, d["kind"], tail)
+                chosen = sel is not None and d["mac"] == sel["mac"]
+                attr = curses.A_REVERSE if chosen else (
+                    self.green if d["connected"] else 0)
+                self.put(y, 1, (">" if chosen else " ") + line, attr)
+
+        if self.banner:
+            self.put(h - 6, 1, self.banner, self.yellow | curses.A_BOLD)
+        for i, line in enumerate(list(self.log)[-3:]):
+            self.put(h - 5 + i, 1, line, curses.A_DIM)
+        self.put(h - 1, 1,
+                 "Up/Dn move  Enter %s  a autoconnect  s scan  p power  x forget  u unnamed  q quit"
+                 % ("connect/disconnect" if sel and sel["paired"] else "pair"),
+                 curses.A_REVERSE)
+        scr.refresh()
+
+    def dialog(self, lines, kind):
+        """Modal box. kind: 'yesno' -> True/False/None, 'text' -> str/None."""
+        h, w = self.scr.getmaxyx()
+        hint = "y = yes    n = no" if kind == "yesno" else "Enter = OK    Esc = cancel"
+        bw = min(w - 2, max(len(s) for s in lines + [hint]) + 6)
+        bh = len(lines) + (5 if kind == "yesno" else 6)
+        if bw < 10 or bh > h:
+            return None
+        win = curses.newwin(bh, bw, max(0, (h - bh) // 2), max(0, (w - bw) // 2))
+        win.keypad(True)
+        win.timeout(200)
+        text = ""
+        while True:
+            if self.cancel_dialog:
+                self.cancel_dialog = False
+                self.say("Request was cancelled by the other side")
+                return None
+            win.erase()
+            win.box()
+            for i, s in enumerate(lines):
+                win.addstr(1 + i, 3, s[:bw - 6], curses.A_BOLD if i == 0 else 0)
+            if kind == "text":
+                win.addstr(len(lines) + 2, 3, ("> " + text)[:bw - 6])
+            win.addstr(bh - 2, 3, hint[:bw - 6], curses.A_DIM)
+            win.refresh()
+            ch = win.getch()
+            if ch == -1:
+                continue
+            if kind == "yesno":
+                if ch in (ord("y"), ord("Y")):
+                    return True
+                if ch in (ord("n"), ord("N"), 27):
+                    return False
+            else:
+                if ch in (10, 13, curses.KEY_ENTER):
+                    return text
+                if ch == 27:
+                    return None
+                if ch in (curses.KEY_BACKSPACE, 127, 8):
+                    text = text[:-1]
+                elif 32 <= ch < 127 and len(text) < 32:
+                    text += chr(ch)
+
+    # ---- behaviour ------------------------------------------------------
+
+    def handle_events(self):
+        while True:
+            try:
+                kind, arg = self.events.get_nowait()
+            except queue.Empty:
+                return
+            who = self.pairing[1] if self.pairing else "a device"
+            if kind == "confirm":
+                ok = self.dialog(["Pairing with " + who,
+                                  "Does the device show this code?", "", "    " + arg], "yesno")
+                self.ctl.send("yes" if ok else "no")
+            elif kind == "accept":
+                ok = self.dialog(["Pairing with " + who, "Accept pairing?"], "yesno")
+                self.ctl.send("yes" if ok else "no")
+            elif kind == "authorize":
+                ok = self.dialog(["Service request", "Allow service " + arg + "?"], "yesno")
+                self.ctl.send("yes" if ok else "no")
+            elif kind in ("pin", "passkey"):
+                what = "PIN code" if kind == "pin" else "passkey (digits)"
+                val = self.dialog(["Pairing with " + who, "Enter the " + what + ":"], "text")
+                self.ctl.send(val or "")
+            elif kind == "paired" and self.pairing:
+                mac, name = self.pairing
+                self.pairing, self.banner = None, None
+                auto = self.dialog(["Paired with " + name,
+                                    "Reconnect to it automatically from now on?"], "yesno")
+                self.ctl.send(("trust " if auto else "untrust ") + mac)
+                self.ctl.send("connect " + mac)
+            elif kind == "pairfail":
+                self.pairing, self.banner = None, None
+
+    def tick(self):
+        now = time.time()
+        adapter, devices, _ = self.snapshot()
+        if self.scan_until and now > self.scan_until:
+            self.scan_until = None
+            self.ctl.send("scan off")
+        if self.reconnect_at and now > self.reconnect_at and adapter and adapter["powered"]:
+            self.reconnect_at = None
+            todo = [d for d in devices
+                    if d["paired"] and d["trusted"] and not d["connected"]]
+            if todo:
+                self.say("Reconnecting: " + ", ".join(d["name"] for d in todo))
+            for d in todo:
+                self.ctl.send("connect " + d["mac"])
+
+    def handle_key(self, ch):
+        adapter, devices, _ = self.snapshot()
+        sel, devs = self.current(devices)
+        powered = bool(adapter and adapter["powered"])
+
+        if ch in (ord("q"), ord("Q")):
+            return False
+        if ch in (curses.KEY_UP, ord("k"), curses.KEY_DOWN, ord("j")) and devs and sel:
+            i = [d["mac"] for d in devs].index(sel["mac"])
+            i += -1 if ch in (curses.KEY_UP, ord("k")) else 1
+            self.selected = devs[i % len(devs)]["mac"]
+        elif ch == ord("u"):
+            self.show_unnamed = not self.show_unnamed
+        elif ch == ord("p"):
+            if adapter is None:
+                self.say("No adapter to switch")
+            elif powered:
+                self.scan_until = None
+                self.ctl.send("power off")
+            else:
+                self.ctl.send("power on")
+                self.reconnect_at = time.time() + 2.5
+        elif ch in (ord("s"), ord("a"), ord("x"), 10, 13, 32, curses.KEY_ENTER) and not powered:
+            self.say("Bluetooth is off - press p to turn it on")
+        elif ch == ord("s"):
+            if self.scan_until:
+                self.scan_until = None
+                self.ctl.send("scan off")
+            else:
+                self.scan_until = time.time() + SCAN_SECONDS
+                self.ctl.send("scan on")
+        elif sel is None:
+            pass
+        elif ch in (10, 13, 32, curses.KEY_ENTER):
+            if not sel["paired"]:
+                self.pairing = (sel["mac"], sel["name"])
+                self.say("Pairing with %s ..." % sel["name"])
+                self.ctl.send("pair " + sel["mac"])
+            elif sel["connected"]:
+                self.ctl.send("disconnect " + sel["mac"])
+            else:
+                self.say("Connecting to %s ..." % sel["name"])
+                self.ctl.send("connect " + sel["mac"])
+        elif ch == ord("a"):
+            if sel["paired"]:
+                self.ctl.send(("untrust " if sel["trusted"] else "trust ") + sel["mac"])
+            else:
+                self.say("Pair the device first")
+        elif ch == ord("x"):
+            if sel["paired"] and self.dialog(
+                    ["Forget " + sel["name"] + "?",
+                     "You will have to pair it again to use it."], "yesno"):
+                self.ctl.send("remove " + sel["mac"])
+        self.poke.set()
+        return True
+
+    def run(self, scr):
+        self.scr = scr
+        curses.curs_set(0)
+        scr.timeout(200)
+        self.green = self.red = self.yellow = 0
+        if curses.has_colors():
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_GREEN, -1)
+            curses.init_pair(2, curses.COLOR_RED, -1)
+            curses.init_pair(3, curses.COLOR_YELLOW, -1)
+            self.green, self.red, self.yellow = (curses.color_pair(n) for n in (1, 2, 3))
+        while True:
+            self.handle_events()
+            self.tick()
+            self.draw()
+            ch = scr.getch()
+            if ch != -1 and not self.handle_key(ch):
+                break
+
+
+def main():
+    if not shutil.which("bluetoothctl"):
+        sys.exit("bluecurse: bluetoothctl not found (on Ubuntu: sudo apt install bluez)")
+    os.environ.setdefault("ESCDELAY", "25")
+    app = App()
+    try:
+        curses.wrapper(app.run)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app.running = False
+        app.ctl.close()
+
+
+if __name__ == "__main__":
+    main()
