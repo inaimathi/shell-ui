@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+#
+# patching - watch for patch files matching a pattern and apply them to a git repo
+#
+# Usage: patching [-a] 'path/to/dump/prefix-*patch' [path/to/repo]
+#
+#   The repo defaults to the current directory.
+#   -a, --all   also apply patches that already exist at startup
+#               (default: only patches that appear while running)
+#
+# Quote the pattern so this script, not your shell, expands it.
+# Requires: entr, git.
+
+set -u
+
+usage() {
+    sed -n '3,13s/^# \{0,1\}//p' "$0"
+    exit "${1:-1}"
+}
+
+all=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        -a|--all)  all=1; shift ;;
+        -h|--help) usage 0 ;;
+        --)        shift; break ;;
+        -*)        echo "patching: unknown option: $1" >&2; usage ;;
+        *)         break ;;
+    esac
+done
+
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    [ $# -gt 2 ] && echo "patching: too many arguments - did your shell expand the pattern? Quote it." >&2
+    usage
+fi
+
+# Expand a leading ~ or ~user, which the shell skips inside quotes.
+expand_tilde() {
+    local path=$1 user home
+    case $path in
+        '~'|'~/'*) path=$HOME${path#\~} ;;
+        '~'*)
+            user=${path#\~}; user=${user%%/*}
+            case $user in
+                *[!A-Za-z0-9._-]*) ;;
+                *) home=$(eval "echo ~$user")
+                   [ "$home" != "~$user" ] && path=$home${path#"~$user"} ;;
+            esac ;;
+    esac
+    printf '%s\n' "$path"
+}
+
+pattern=$(expand_tilde "$1")
+repo=$(expand_tilde "${2:-.}")
+
+case $pattern in
+    *[*?[]*) ;;
+    *) echo "patching: '$1' has no wildcard - did your shell expand the pattern? Quote it." >&2
+       exit 1 ;;
+esac
+
+command -v entr >/dev/null || { echo "patching: entr not found" >&2; exit 1; }
+
+dir=$(cd "$(dirname -- "$pattern")" 2>/dev/null && pwd) ||
+    { echo "patching: no such directory: $(dirname -- "$pattern")" >&2; exit 1; }
+PATCHING_PATTERN=$dir/$(basename -- "$pattern")
+
+PATCHING_REPO=$(cd "$repo" 2>/dev/null && pwd) &&
+    git -C "$PATCHING_REPO" rev-parse --git-dir >/dev/null 2>&1 ||
+    { echo "patching: not a git repository: $repo" >&2; exit 1; }
+
+# State for this run: "ok:<path>" for handled patches, and
+# "fail:<path>:<cksum>" for failed attempts, so a patch is only retried
+# once its content changes (e.g. the writer finishes writing it).
+PATCHING_STATE=$(mktemp) || exit 1
+trap 'rm -f "$PATCHING_STATE"' EXIT
+trap 'exit 130' INT TERM
+
+matches() {
+    local IFS=            # no word splitting, so paths with spaces survive
+    shopt -s nullglob
+    # shellcheck disable=SC2086
+    printf '%s\n' $PATCHING_PATTERN
+}
+
+scan() {
+    local p sig
+    matches | while IFS= read -r p; do
+        [ -f "$p" ] || continue
+        grep -qxF "ok:$p" "$PATCHING_STATE" && continue
+        sig="fail:$p:$(cksum < "$p")"
+        grep -qxF "$sig" "$PATCHING_STATE" && continue
+        if git -C "$PATCHING_REPO" apply "$p"; then
+            echo "ok:$p" >> "$PATCHING_STATE"
+            echo "patching: applied $p"
+        else
+            echo "$sig" >> "$PATCHING_STATE"
+            echo "patching: could not apply $p (will retry if it changes)" >&2
+        fi
+    done
+}
+
+export PATCHING_PATTERN PATCHING_REPO PATCHING_STATE
+export -f matches scan
+
+# Unless -a was given, mark everything already present as handled.
+if [ "$all" -eq 0 ]; then
+    matches | sed 's/^/ok:/' > "$PATCHING_STATE"
+fi
+
+echo "patching: watching $PATCHING_PATTERN -> $PATCHING_REPO"
+
+# entr -d exits when a file is added to the directory; restarting it picks
+# up the new file list and runs scan straight away. Watching the patch files
+# themselves re-runs scan when a writer finishes with one.
+while :; do
+    { printf '%s\n' "$dir"; matches; } | entr -dn bash -c scan
+    sleep 0.5
+done
